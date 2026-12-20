@@ -21,15 +21,13 @@ public final class NativeCompressor {
         String m = mime == null ? "" : mime.toLowerCase();
         if (m.startsWith("image/")) {
             ImageCompression.Result r = ImageCompression.compress(context, uri, name, originalBytes, targetBytes, outputFormat);
-            if (r.original) {
-                File copy = FileUtils.newTemp(context, "original_", ext(name));
-                FileUtils.copy(context, uri, copy);
-                return new MainActivity.NativeResult(copy, name, mime, r.message, true);
-            }
+            if (r.original) return keepOriginal(context, uri, name, mime, originalBytes, r.message);
             progress.update(98, "Finishing image…");
-            return new MainActivity.NativeResult(r.file, FileUtils.baseName(name) + "-compressed." + r.ext,
-                    r.ext.equals("jpg") ? "image/jpeg" : "image/webp",
-                    "Quality " + r.quality + "% • " + Math.round(r.scale * 100) + "% dimensions", false);
+            String outMime = r.ext.equals("jpg") ? "image/jpeg" : r.ext.equals("png") ? "image/png" : "image/webp";
+            String detail = r.ext.equals("png")
+                    ? "Lossless PNG • " + Math.round(r.scale * 100) + "% dimensions"
+                    : "Quality " + r.quality + "% • " + Math.round(r.scale * 100) + "% dimensions";
+            return new MainActivity.NativeResult(r.file, FileUtils.baseName(name) + "-compressed." + r.ext, outMime, detail, false);
         }
 
         if (m.startsWith("video/") || looksVideo(name)) {
@@ -43,11 +41,7 @@ public final class NativeCompressor {
         if ("application/pdf".equals(m) || name.toLowerCase().endsWith(".pdf")) {
             progress.update(5, "Opening PDF…");
             PdfCompression.ImageResult r = PdfCompression.compress(context, uri, originalBytes, targetBytes);
-            if (r.file == null) {
-                File copy = FileUtils.newTemp(context, "original_", ".pdf");
-                FileUtils.copy(context, uri, copy);
-                return new MainActivity.NativeResult(copy, name, "application/pdf", r.detail, true);
-            }
+            if (r.file == null) return keepOriginal(context, uri, name, "application/pdf", originalBytes, r.detail);
             progress.update(98, "Finishing PDF…");
             return new MainActivity.NativeResult(r.file, FileUtils.baseName(name) + "-compressed.pdf", "application/pdf", r.detail, false);
         }
@@ -56,9 +50,7 @@ public final class NativeCompressor {
         File gz = FileUtils.gzip(context, uri, name);
         if (originalBytes > 0 && gz.length() >= originalBytes) {
             gz.delete();
-            File copy = FileUtils.newTemp(context, "original_", ext(name));
-            FileUtils.copy(context, uri, copy);
-            return new MainActivity.NativeResult(copy, name, mime, "Gzip was not smaller; original kept unchanged.", true);
+            return keepOriginal(context, uri, name, mime, originalBytes, "Gzip was not smaller; original kept unchanged.");
         }
         progress.update(98, "Finishing…");
         return new MainActivity.NativeResult(gz, name + ".gz", "application/gzip", "Lossless gzip", false);
@@ -77,9 +69,7 @@ public final class NativeCompressor {
             @Override public void done(File output, long original, long outSize, String ext, String detail) {
                 try {
                     if (output == null) {
-                        File copy = FileUtils.newTemp(context, "original_", ext(name));
-                        FileUtils.copy(context, uri, copy);
-                        result.set(new MainActivity.NativeResult(copy, name, mimeFor(video), detail, true));
+                        result.set(keepOriginal(context, uri, name, mimeFor(video), original, detail));
                     } else {
                         result.set(new MainActivity.NativeResult(output, FileUtils.baseName(name) + "-compressed." + ext, mimeFor(video), detail, false));
                     }
@@ -94,6 +84,16 @@ public final class NativeCompressor {
         if (error.get() != null) throw error.get();
         if (result.get() == null) throw new Exception("Native media compressor returned no result.");
         return result.get();
+    }
+
+    /**
+     * The original is already the best result: point at it instead of copying it into the cache
+     * (a 1 GB video would otherwise cost another 1 GB of cache for nothing).
+     */
+    private static MainActivity.NativeResult keepOriginal(Context context, Uri uri, String name, String mime,
+                                                          long originalBytes, String detail) {
+        long size = originalBytes > 0 ? originalBytes : FileUtils.size(context, uri);
+        return new MainActivity.NativeResult(null, uri, Math.max(0, size), name, mime, detail, true);
     }
 
     private static String mimeFor(boolean video) { return video ? "video/mp4" : "audio/mp4"; }

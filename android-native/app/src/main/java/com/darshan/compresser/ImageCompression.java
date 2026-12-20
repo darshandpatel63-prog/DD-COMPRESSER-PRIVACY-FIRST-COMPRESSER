@@ -44,30 +44,29 @@ public final class ImageCompression {
         }
         if (bitmap == null) throw new IOException("This image could not be decoded.");
 
-        String format = requestedFormat == null ? "Auto" : requestedFormat;
+        String format = requestedFormat == null ? "Same as original" : requestedFormat;
+        boolean sameAsOriginal = "Auto".equalsIgnoreCase(format) || format.toLowerCase().startsWith("same");
         boolean sourceJpeg = lower.endsWith(".jpg") || lower.endsWith(".jpeg");
+        boolean sourcePng = lower.endsWith(".png");
+        boolean sourceWebp = lower.endsWith(".webp");
 
         Bitmap.CompressFormat compressFormat;
         String ext;
-        if ("JPEG".equalsIgnoreCase(format)) {
+        if ("JPEG".equalsIgnoreCase(format) || (sameAsOriginal && sourceJpeg)) {
             compressFormat = Bitmap.CompressFormat.JPEG;
             ext = "jpg";
-        } else if ("PNG".equalsIgnoreCase(format)) {
+        } else if ("PNG".equalsIgnoreCase(format) || (sameAsOriginal && sourcePng)) {
             compressFormat = Bitmap.CompressFormat.PNG;
             ext = "png";
-        } else if ("WebP".equalsIgnoreCase(format)) {
+        } else if ("WebP".equalsIgnoreCase(format) || sameAsOriginal) {
+            // WebP is the explicit choice, the "same" choice for WebP files,
+            // and the best modern fallback for formats Android cannot write (HEIC, BMP...).
             compressFormat = Build.VERSION.SDK_INT >= 30
                     ? Bitmap.CompressFormat.WEBP_LOSSY : Bitmap.CompressFormat.WEBP;
             ext = "webp";
-        } else if (sourceJpeg) {
+        } else {
             compressFormat = Bitmap.CompressFormat.JPEG;
             ext = "jpg";
-        } else if (Build.VERSION.SDK_INT >= 30) {
-            compressFormat = Bitmap.CompressFormat.WEBP_LOSSY;
-            ext = "webp";
-        } else {
-            compressFormat = Bitmap.CompressFormat.WEBP;
-            ext = "webp";
         }
 
         List<Double> scales = new ArrayList<>();
@@ -115,10 +114,19 @@ public final class ImageCompression {
                 if (!scaled.compress(compressFormat, q, out))
                     throw new IOException("Android image encoder failed.");
             }
-            if (fallback.length() < (originalBytes > 0 ? originalBytes : Long.MAX_VALUE)) {
-                if (best == null || fallback.length() < best.size) {
+            long fbSize = fallback.length();
+            boolean smaller = fbSize < (originalBytes > 0 ? originalBytes : Long.MAX_VALUE);
+            if (compressFormat == Bitmap.CompressFormat.PNG && smaller && fbSize <= targetBytes) {
+                // PNG is lossless, so only the dimensions can change: keep the LARGEST size that fits the target.
+                if (best != null) best.file.delete();
+                best = new Candidate(fallback, 100, scale, fbSize);
+                if (scaled != bitmap) scaled.recycle();
+                break;
+            }
+            if (smaller) {
+                if (best == null || fbSize < best.size) {
                     if (best != null) best.file.delete();
-                    best = new Candidate(fallback, 70, scale, fallback.length());
+                    best = new Candidate(fallback, compressFormat == Bitmap.CompressFormat.PNG ? 100 : 70, scale, fbSize);
                 } else {
                     fallback.delete();
                 }

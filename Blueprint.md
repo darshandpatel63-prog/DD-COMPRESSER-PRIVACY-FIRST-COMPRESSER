@@ -84,3 +84,9 @@ These are real application functions and should remain functional in the Android
 
 ## Cleanup rule for future changes
 Before deleting any file, search the complete repository for imports, script/style references, asset paths, workflow references, legal references, and deployment references. Delete only when no real use remains.
+
+## v1.1 update notes (native Android)
+- File cards show a real preview (image / video frame / PDF first page / audio cover, else a type badge). Tapping the preview opens the file in the system viewer; the same works for compressed results. Thumbnails are memory-only (`Thumbnails.java`).
+- Interstitials: due after every 3rd or 4th finished compression (re-rolled after each ad) plus an occasional random one (20%) at natural pauses only (batch finished / file saved). 90 s cooldown, no random ad in the first 30 s, never while compressing.
+- Cache: `FileUtils.clearTemp` empties `cache/shared` and stray cache-root files at app start, at the start of every batch and when the app finishes. Old results are deleted on re-compress/remove. An "original kept" result no longer copies the file into the cache; a copy is staged only if the user shares it.
+- Default output format is "Same as original" (JPEG→JPEG, PNG→PNG, WebP→WebP). Video stays MP4, audio M4A, other files GZIP (platform encoder limits).

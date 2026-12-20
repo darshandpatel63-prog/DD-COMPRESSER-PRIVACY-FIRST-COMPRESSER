@@ -2,11 +2,14 @@ package com.darshan.compresser;
 
 import android.app.Activity;
 import android.content.*;
+import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.*;
 import android.provider.MediaStore;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.*;
 import android.widget.*;
@@ -38,7 +41,13 @@ public class MainActivity extends Activity {
     private static final String TEST_REWARDED_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/5354046379";
     private static final String TEST_NATIVE_AD_UNIT_ID = "ca-app-pub-3940256099942544/2247696110";
     private static final String TEST_APP_OPEN_AD_UNIT_ID = "ca-app-pub-3940256099942544/9257395921";
-    private static final int INTERSTITIAL_INTERVAL = 15;
+    // Interstitial pacing: one ad every 3 or 4 finished compressions (re-rolled after each ad),
+    // plus an occasional random one. A cooldown keeps it from ever feeling spammy.
+    private static final int INTERSTITIAL_MIN_EVERY = 3;
+    private static final int INTERSTITIAL_MAX_EVERY = 4;
+    private static final double RANDOM_INTERSTITIAL_CHANCE = 0.20;
+    private static final long INTERSTITIAL_COOLDOWN_MS = 90_000L;
+    private static final long RANDOM_AD_STARTUP_GRACE_MS = 30_000L;
     private static final int NATIVE_AD_INTERVAL = 3;
     private static final int LARGE_BATCH_MIN_FILES = 7;
     private static final int LARGE_BATCHES_FOR_REWARD = 4;
@@ -66,6 +75,12 @@ public class MainActivity extends Activity {
     private boolean compressionRunning = false;
     private final Runnable adFreeExpiryRunnable = this::refreshAdFreeUi;
     private int completedCompressionCountForAds = 0;
+    private final Random adRandom = new Random();
+    private int interstitialThreshold = INTERSTITIAL_MIN_EVERY
+            + adRandom.nextInt(INTERSTITIAL_MAX_EVERY - INTERSTITIAL_MIN_EVERY + 1);
+    private boolean interstitialDue = false;
+    private long lastInterstitialShownMs = 0L;
+    private final long appStartMs = SystemClock.elapsedRealtime();
     private int completedCompressionResultsForNativeAds = 0;
     private int completedLargeBatchCount = 0;
     private long adFreeUntilMs = 0L;
@@ -77,6 +92,7 @@ public class MainActivity extends Activity {
     private ProgressBar progress;
     private TextView status;
     private final ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbExecutor = java.util.concurrent.Executors.newFixedThreadPool(2);
     private final Handler main = new Handler(Looper.getMainLooper());
 
     @Override public void onCreate(Bundle state) {
@@ -86,6 +102,8 @@ public class MainActivity extends Activity {
         adFreeUntilMs = getSharedPreferences(AD_PREFS, MODE_PRIVATE).getLong("ad_free_until", 0L);
         completedLargeBatchCount = getSharedPreferences(AD_PREFS, MODE_PRIVATE).getInt("large_batch_count", 0);
         if (isAdFreeActive()) scheduleAdFreeExpiry();
+        // Anything left in the cache by a previous session (old results, trial encodes) is garbage now.
+        executor.execute(() -> FileUtils.clearTemp(getApplicationContext(), null));
         buildUi();
         initializeAdConsent();
         handleIncoming(getIntent());
@@ -122,6 +140,8 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        thumbExecutor.shutdownNow();
+        if (isFinishing()) FileUtils.clearTemp(getApplicationContext(), null);
         if (bannerAdView != null) {
             bannerAdView.destroy();
             bannerAdView = null;
@@ -523,18 +543,41 @@ public class MainActivity extends Activity {
         if (completedCompressionResultsForNativeAds % NATIVE_AD_INTERVAL == 0) {
             loadNativeAdAfter(item);
         }
-        if (completedCompressionCountForAds < INTERSTITIAL_INTERVAL) return;
-        completedCompressionCountForAds = 0;
+        // Never interrupt a running batch: just mark the ad as due; it is shown when the batch ends.
+        if (completedCompressionCountForAds >= interstitialThreshold) interstitialDue = true;
+    }
+
+    /**
+     * Shows an interstitial only at natural pauses (batch finished, file saved) -
+     * never while compressing, never right after launch, never twice within the cooldown.
+     * @param allowRandom also allow the occasional random interstitial
+     */
+    private void maybeShowInterstitial(boolean allowRandom) {
+        if (!adsSdkReady || consentInformation == null || !consentInformation.canRequestAds()
+                || isAdFreeActive() || isFinishing() || !activityResumed
+                || showingFullScreenAd || compressionRunning) return;
+        long now = SystemClock.elapsedRealtime();
+        if (lastInterstitialShownMs != 0 && now - lastInterstitialShownMs < INTERSTITIAL_COOLDOWN_MS) return;
+        boolean randomHit = allowRandom && !interstitialDue
+                && now - appStartMs > RANDOM_AD_STARTUP_GRACE_MS
+                && adRandom.nextDouble() < RANDOM_INTERSTITIAL_CHANCE;
+        if (!interstitialDue && !randomHit) return;
         if (interstitialAd == null) {
-            loadInterstitialAd();
+            loadInterstitialAd(); // stays due, will be tried again at the next pause
             return;
         }
         InterstitialAd adToShow = interstitialAd;
         interstitialAd = null;
+        interstitialDue = false;
+        completedCompressionCountForAds = 0;
+        interstitialThreshold = INTERSTITIAL_MIN_EVERY
+                + adRandom.nextInt(INTERSTITIAL_MAX_EVERY - INTERSTITIAL_MIN_EVERY + 1);
         showingFullScreenAd = true;
+        lastInterstitialShownMs = now;
         adToShow.setFullScreenContentCallback(new FullScreenContentCallback() {
             @Override public void onAdDismissedFullScreenContent() {
                 showingFullScreenAd = false;
+                lastInterstitialShownMs = SystemClock.elapsedRealtime();
                 loadInterstitialAd();
             }
             @Override public void onAdFailedToShowFullScreenContent(AdError error) {
@@ -677,11 +720,25 @@ public class MainActivity extends Activity {
     private void addCard(Item item) {
         LinearLayout card = card();
 
+        LinearLayout header = row();
+        FrameLayout preview = createPreview(64, item.mime, item.name, item.uri, null,
+                () -> openFile(item.uri, item.mime, item.name));
+        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(dp(64), dp(64));
+        previewParams.setMargins(0, 0, dp(12), 0);
+        header.addView(preview, previewParams);
+
+        LinearLayout fileInfo = new LinearLayout(this);
+        fileInfo.setOrientation(LinearLayout.VERTICAL);
         TextView name = text(item.name, 13.5f, Color.WHITE);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        card.addView(name);
-        card.addView(text((item.size > 0 ? FileUtils.formatBytes(item.size) : "Unknown size") + "  •  " + item.category(),
-                10.5f, Color.rgb(132,140,148)), margin(0,2,0,9));
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        fileInfo.addView(name);
+        fileInfo.addView(text((item.size > 0 ? FileUtils.formatBytes(item.size) : "Unknown size") + "  •  " + item.category(),
+                10.5f, Color.rgb(132,140,148)), margin(0,2,0,0));
+        fileInfo.addView(text("Tap the preview to open", 9.5f, Color.rgb(98,184,165)), margin(0,3,0,0));
+        header.addView(fileInfo, new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(header, margin(0,0,0,9));
 
         TextView formatLabel = text("OUTPUT FORMAT", 9, Color.rgb(126,134,142));
         formatLabel.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -722,7 +779,11 @@ public class MainActivity extends Activity {
         card.addView(sizeRow);
 
         Button remove = button("Remove", Color.rgb(32,37,42), Color.rgb(190,196,202));
-        remove.setOnClickListener(v -> { items.remove(item); list.removeView(card); updateButton(); });
+        remove.setOnClickListener(v -> {
+            if (compressionRunning) { toast("Please wait until compression finishes."); return; }
+            discardResult(item);
+            items.remove(item); list.removeView(card); updateButton();
+        });
         card.addView(remove, margin(0,8,0,0));
 
         item.card = card;
@@ -752,6 +813,8 @@ public class MainActivity extends Activity {
     private void startCompressionBatch(boolean earnedBatchAd) {
         if (items.isEmpty() || compressionRunning) return;
         compressionRunning = true;
+        // Re-compressing replaces the old results: delete their files instead of letting them pile up.
+        for (Item it : items) discardResult(it);
         final ArrayList<Item> batchItems = new ArrayList<>(items);
         final int batchFileCount = batchItems.size();
         compressButton.setEnabled(false);
@@ -759,6 +822,7 @@ public class MainActivity extends Activity {
         progress.setProgress(0);
 
         executor.execute(() -> {
+            FileUtils.clearTemp(getApplicationContext(), null); // start every batch with an empty cache
             int done = 0;
             int successfulFiles = 0;
             for (Item item : batchItems) {
@@ -787,7 +851,8 @@ public class MainActivity extends Activity {
                 compressionRunning = false;
                 compressButton.setEnabled(true);
                 progress.setVisibility(View.GONE);
-                status.setText("Done. Saved files go directly to Downloads / DD Compressor.");
+                status.setText("Done. Tap Save to store files in Downloads / DD Compressor.");
+                main.postDelayed(() -> maybeShowInterstitial(true), 700);
                 if (batchFileCount >= LARGE_BATCH_MIN_FILES && completedSuccessfully >= LARGE_BATCH_MIN_FILES) {
                     completedLargeBatchCount++;
                     getSharedPreferences(AD_PREFS, MODE_PRIVATE).edit()
@@ -806,55 +871,198 @@ public class MainActivity extends Activity {
     private void showResult(Item item) {
         if (item.card == null || item.result == null) return;
         recordSuccessfulCompressionForAds(item);
-        LinearLayout resultRow = row();
-        TextView t = text(item.result.originalKept
-                ? "Original kept • " + FileUtils.formatBytes(item.result.output.length())
-                : FileUtils.formatBytes(item.result.output.length()) + " • " + item.result.detail,
-                10.5f, item.result.originalKept ? Color.rgb(227,162,74) : Color.rgb(98,184,165));
-        resultRow.addView(t, new LinearLayout.LayoutParams(0, dp(44), 1));
+        final NativeResult r = item.result;
+        if (item.resultView != null) item.card.removeView(item.resultView);
 
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout top = row();
+        FrameLayout preview = createPreview(56, r.mime, r.outputName, r.originalUri, r.output, () -> openResult(r));
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(dp(56), dp(56));
+        pp.setMargins(0, 0, dp(12), 0);
+        top.addView(preview, pp);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        TextView t = text(r.originalKept
+                ? "Original kept • " + FileUtils.formatBytes(r.size)
+                : FileUtils.formatBytes(r.size) + " • " + r.detail,
+                10.5f, r.originalKept ? Color.rgb(227,162,74) : Color.rgb(98,184,165));
+        info.addView(t);
+        if (r.originalKept) info.addView(text(r.detail, 9.5f, Color.rgb(132,140,148)), margin(0,2,0,0));
+        info.addView(text("Tap the preview to open", 9.5f, Color.rgb(126,134,142)), margin(0,2,0,0));
+        top.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        box.addView(top);
+
+        LinearLayout actions = row();
         Button save = button("Save", Color.rgb(32,37,42), Color.WHITE);
-        save.setOnClickListener(v -> saveDirect(item.result));
+        save.setOnClickListener(v -> saveDirect(r));
         Button share = button("Share", Color.rgb(32,37,42), Color.WHITE);
-        share.setOnClickListener(v -> share(item.result));
-        resultRow.addView(save, new LinearLayout.LayoutParams(dp(82),dp(44)));
-        resultRow.addView(share, new LinearLayout.LayoutParams(dp(82),dp(44)));
-        item.card.addView(resultRow, margin(0,10,0,0));
+        share.setOnClickListener(v -> share(r));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(44), 1);
+        lp2.setMargins(dp(8), 0, 0, 0);
+        actions.addView(save, lp1);
+        actions.addView(share, lp2);
+        box.addView(actions, margin(0,8,0,0));
+
+        item.resultView = box;
+        item.card.addView(box, margin(0,10,0,0));
+    }
+
+    /** Square preview that opens the file when tapped. Thumbnails stay in memory only. */
+    private FrameLayout createPreview(int sizeDp, String mime, String name, Uri uri, File file, Runnable onClick) {
+        FrameLayout box = new FrameLayout(this);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.rgb(32,37,42));
+        bg.setCornerRadius(dp(10));
+        box.setBackground(bg);
+        final int radius = dp(10);
+        box.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+            }
+        });
+        box.setClipToOutline(true);
+
+        final ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        box.addView(image, new FrameLayout.LayoutParams(-1, -1));
+
+        final String kind = Thumbnails.kind(mime, name);
+        final TextView badge = text(("video".equals(kind) ? "▶ " : "") + Thumbnails.badge(mime, name), 10, Color.rgb(154,161,168));
+        badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        badge.setGravity(Gravity.CENTER);
+        box.addView(badge, new FrameLayout.LayoutParams(-1, -1));
+
+        final TextView play = text("▶", 15, Color.WHITE);
+        play.setShadowLayer(6, 0, 0, Color.BLACK);
+        play.setGravity(Gravity.CENTER);
+        play.setVisibility(View.GONE);
+        box.addView(play, new FrameLayout.LayoutParams(-1, -1));
+
+        box.setContentDescription("Open " + name);
+        box.setClickable(true);
+        box.setOnClickListener(v -> onClick.run());
+
+        final int px = dp(sizeDp) * 2;
+        thumbExecutor.execute(() -> {
+            Bitmap bmp = Thumbnails.load(getApplicationContext(), uri, file, mime, name, px);
+            if (bmp == null) return;
+            main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                image.setImageBitmap(bmp);
+                badge.setVisibility(View.GONE);
+                if ("video".equals(kind)) play.setVisibility(View.VISIBLE);
+            });
+        });
+        return box;
+    }
+
+    private void openResult(NativeResult r) {
+        try {
+            Uri uri = r.output != null
+                    ? FileProvider.getUriForFile(this, "com.darshan.compresser.fileprovider", r.output)
+                    : r.originalUri;
+            openFile(uri, r.mime, r.outputName);
+        } catch (Exception e) { toast("Could not open file: " + e.getMessage()); }
+    }
+
+    private void openFile(Uri uri, String mime, String name) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, FileUtils.viewMime(mime, name));
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            suppressNextBackgroundCount = true; // opening a viewer must not count towards app-open ads
+            startActivity(i);
+        } catch (ActivityNotFoundException e) {
+            suppressNextBackgroundCount = false;
+            toast("No app found that can open this file type.");
+        } catch (Exception e) {
+            suppressNextBackgroundCount = false;
+            toast("Could not open file: " + e.getMessage());
+        }
+    }
+
+    /** Removes a result's view and deletes every cache file that belongs to it. */
+    private void discardResult(Item item) {
+        if (item.resultView != null && item.card != null) item.card.removeView(item.resultView);
+        item.resultView = null;
+        if (item.result != null) {
+            FileUtils.deleteQuietly(item.result.output);
+            FileUtils.deleteQuietly(item.result.stagedCopy);
+            item.result = null;
+        }
     }
 
     private void saveDirect(NativeResult result) {
         executor.execute(() -> {
+            Uri created = null;
             try {
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.Downloads.DISPLAY_NAME, result.outputName);
-                values.put(MediaStore.Downloads.MIME_TYPE, result.mime);
+                values.put(MediaStore.Downloads.MIME_TYPE, FileUtils.viewMime(result.mime, result.outputName));
                 values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DD Compressor");
-                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) throw new IOException("Android could not create the Downloads file.");
-                try (InputStream in = new BufferedInputStream(new FileInputStream(result.output));
-                     OutputStream out = new BufferedOutputStream(getContentResolver().openOutputStream(uri))) {
-                    if (out == null) throw new IOException("Could not open Downloads file.");
+                created = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (created == null) throw new IOException("Android could not create the Downloads file.");
+                InputStream rawIn = result.output != null
+                        ? new FileInputStream(result.output)
+                        : getContentResolver().openInputStream(result.originalUri);
+                OutputStream rawOut = getContentResolver().openOutputStream(created);
+                if (rawIn == null || rawOut == null) {
+                    if (rawIn != null) rawIn.close();
+                    if (rawOut != null) rawOut.close();
+                    throw new IOException("Could not open the file for saving.");
+                }
+                try (InputStream in = new BufferedInputStream(rawIn);
+                     OutputStream out = new BufferedOutputStream(rawOut)) {
                     byte[] b = new byte[128*1024];
                     int n;
                     while ((n = in.read(b)) >= 0) out.write(b,0,n);
                 }
-                main.post(() -> toast("Saved to Downloads / DD Compressor"));
+                main.post(() -> {
+                    toast("Saved to Downloads / DD Compressor");
+                    main.postDelayed(() -> maybeShowInterstitial(true), 600);
+                });
             } catch (Exception e) {
+                if (created != null) { try { getContentResolver().delete(created, null, null); } catch (Exception ignored) {} }
                 main.post(() -> toast("Could not save: " + e.getMessage()));
             }
         });
     }
 
     private void share(NativeResult result) {
+        if (result.output != null) { shareFile(result.output, result.mime, result.outputName); return; }
+        // Original kept: it was never copied. Stage a copy only now, only for sharing.
+        if (result.stagedCopy != null && result.stagedCopy.exists()) {
+            shareFile(result.stagedCopy, result.mime, result.outputName);
+            return;
+        }
+        toast("Preparing file…");
+        executor.execute(() -> {
+            try {
+                File copy = FileUtils.newTemp(this, "share_", extOf(result.outputName));
+                FileUtils.copy(this, result.originalUri, copy);
+                result.stagedCopy = copy;
+                main.post(() -> shareFile(copy, result.mime, result.outputName));
+            } catch (Exception e) { main.post(() -> toast("Could not share: " + e.getMessage())); }
+        });
+    }
+
+    private void shareFile(File file, String mime, String name) {
         try {
-            Uri uri = FileProvider.getUriForFile(this, "com.darshan.compresser.fileprovider", result.output);
+            Uri uri = FileProvider.getUriForFile(this, "com.darshan.compresser.fileprovider", file);
             Intent i = new Intent(Intent.ACTION_SEND);
-            i.setType(result.mime);
+            i.setType(FileUtils.viewMime(mime, name));
             i.putExtra(Intent.EXTRA_STREAM, uri);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            suppressNextBackgroundCount = true;
             startActivity(Intent.createChooser(i, "Share compressed file"));
-        } catch (Exception e) { toast("Could not share: " + e.getMessage()); }
+        } catch (Exception e) { suppressNextBackgroundCount = false; toast("Could not share: " + e.getMessage()); }
     }
+
+    private static String extOf(String n) { int i = n.lastIndexOf('.'); return i > 0 ? n.substring(i) : ".bin"; }
 
     private void handleIncoming(Intent intent) {
         if (intent == null) return;
@@ -914,9 +1122,9 @@ public class MainActivity extends Activity {
 
     static final class Item {
         final Uri uri; final String name; final long size; final String mime;
-        LinearLayout card; NativeResult result;
+        LinearLayout card; LinearLayout resultView; NativeResult result;
         EditText targetValue; Spinner targetUnit;
-        String outputFormat = "Auto"; long targetBytes;
+        String outputFormat = "Same as original"; long targetBytes;
         Item(Uri u,String n,long s,String m){uri=u;name=n;size=s;mime=m;}
         String category(){
             if(mime.startsWith("image/"))return"Image";
@@ -926,7 +1134,7 @@ public class MainActivity extends Activity {
             return"Other";
         }
         String[] formatOptions(){
-            if(mime.startsWith("image/")) return new String[]{"Auto","JPEG","WebP","PNG"};
+            if(mime.startsWith("image/")) return new String[]{"Same as original","JPEG","WebP","PNG"};
             if(mime.startsWith("video/")) return new String[]{"MP4"};
             if(mime.startsWith("audio/")) return new String[]{"M4A (AAC)"};
             if("application/pdf".equals(mime)) return new String[]{"PDF"};
@@ -935,7 +1143,13 @@ public class MainActivity extends Activity {
     }
 
     public static final class NativeResult {
-        final File output; final String outputName; final String mime; final String detail; final boolean originalKept;
-        NativeResult(File f,String n,String m,String d,boolean o){output=f;outputName=n;mime=m;detail=d;originalKept=o;}
+        final File output;          // null when the original was kept (no cache copy is made)
+        final Uri originalUri;      // set when the original was kept
+        final long size; final String outputName; final String mime; final String detail; final boolean originalKept;
+        volatile File stagedCopy;   // only created if the user shares an untouched original
+        NativeResult(File f,String n,String m,String d,boolean o){ this(f,null,f==null?0:f.length(),n,m,d,o); }
+        NativeResult(File f,Uri src,long s,String n,String m,String d,boolean o){
+            output=f;originalUri=src;size=s;outputName=n;mime=m;detail=d;originalKept=o;
+        }
     }
 }

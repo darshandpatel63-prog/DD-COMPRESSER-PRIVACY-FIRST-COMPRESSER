@@ -4,9 +4,11 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
 
 import java.io.*;
 import java.util.Locale;
+import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
 public final class FileUtils {
@@ -52,6 +54,46 @@ public final class FileUtils {
         File dir = new File(context.getCacheDir(), "shared");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("Could not prepare temporary storage.");
         return File.createTempFile(prefix, suffix, dir);
+    }
+
+
+    /** Best MIME type for ACTION_VIEW / ACTION_SEND (resolves wildcards such as "video/*"). */
+    public static String viewMime(String mime, String name) {
+        if (mime != null && !mime.isEmpty() && !mime.contains("*") && !"application/octet-stream".equals(mime)) return mime;
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        if (dot >= 0 && dot < name.length() - 1) {
+            String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(Locale.US));
+            if (m != null) return m;
+        }
+        return mime != null && !mime.isEmpty() && !"application/octet-stream".equals(mime) ? mime : "*/*";
+    }
+
+    public static void deleteQuietly(File f) {
+        try { if (f != null && f.exists()) f.delete(); } catch (Exception ignored) {}
+    }
+
+    /**
+     * Removes every temporary file this app created: trial encodes, old results, staged copies
+     * and stray files that libraries drop straight into the cache root.
+     * Files listed in keep (may be null) are left alone.
+     */
+    public static void clearTemp(Context context, Set<File> keep) {
+        File cache = context.getCacheDir();
+        deleteChildren(new File(cache, "shared"), keep, true);
+        File[] root = cache == null ? null : cache.listFiles();
+        if (root != null) for (File f : root) {
+            if (f.isFile() && (keep == null || !keep.contains(f))) f.delete();
+        }
+    }
+
+    private static void deleteChildren(File dir, Set<File> keep, boolean top) {
+        File[] files = dir == null ? null : dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (keep != null && keep.contains(f)) continue;
+            if (f.isDirectory()) { deleteChildren(f, keep, false); f.delete(); }
+            else f.delete();
+        }
     }
 
     public static void copy(Context context, Uri source, File dest) throws IOException {
